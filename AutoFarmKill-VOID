@@ -59,6 +59,12 @@ local TARGET_SWITCH_DELAY = 0.01
 -- ==========================================
 local autoKillEnabled = false
 local spamGrabEnabled = false
+local deathTpEnabled = false
+local deathSavedCFrame = nil
+local deathRecordedForLife = false
+local deathWatcherConn = nil
+local deathHealthConn = nil
+
 local waitingInArena = false
 local targetLockActive = false
 local lockedTarget = nil
@@ -214,6 +220,7 @@ local UI = {
 	consoleList = nil,
 	toggleBtn = nil,
 	spamGrabBtn = nil,
+	deathTpBtn = nil,
 	resetStatsBtn = nil,
 	minBtn = nil,
 	minimized = false,
@@ -507,6 +514,11 @@ local function refreshStatsUI()
 		UI.spamGrabBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 		UI.spamGrabBtn.BackgroundColor3 = spamGrabEnabled and Color3.fromRGB(92, 24, 178) or Color3.fromRGB(36, 24, 58)
 	end
+	if UI.deathTpBtn then
+		UI.deathTpBtn.Text = deathTpEnabled and "DEATH TP  •  ATIVADO" or "DEATH TP  •  DESATIVADO"
+		UI.deathTpBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+		UI.deathTpBtn.BackgroundColor3 = deathTpEnabled and Color3.fromRGB(92, 24, 178) or Color3.fromRGB(36, 24, 58)
+	end
 end
 
 local function getRoot(character)
@@ -519,6 +531,72 @@ end
 
 local function getHead(character)
 	return character and character:FindFirstChild("Head")
+end
+
+local function clearDeathWatchers()
+	if deathWatcherConn then
+		pcall(function()
+			deathWatcherConn:Disconnect()
+		end)
+		deathWatcherConn = nil
+	end
+	if deathHealthConn then
+		pcall(function()
+			deathHealthConn:Disconnect()
+		end)
+		deathHealthConn = nil
+	end
+end
+
+local function recordDeathSpot(char)
+	if deathRecordedForLife then
+		return
+	end
+	local targetChar = char or LocalPlayer.Character
+	local root = getRoot(targetChar) or (targetChar and targetChar.PrimaryPart)
+	if root then
+		deathSavedCFrame = CFrame.new(root.Position + Vector3.new(0, 1.5, 0))
+		deathRecordedForLife = true
+	end
+end
+
+local function bindDeathWatcher(char)
+	clearDeathWatchers()
+	deathRecordedForLife = false
+	if not char then
+		return
+	end
+	local hum = getHumanoid(char) or char:WaitForChild("Humanoid", 6)
+	if not hum then
+		return
+	end
+	deathWatcherConn = hum.Died:Connect(function()
+		recordDeathSpot(char)
+	end)
+	deathHealthConn = hum:GetPropertyChangedSignal("Health"):Connect(function()
+		if hum.Health <= 0 then
+			recordDeathSpot(char)
+		end
+	end)
+end
+
+local function setDeathTpEnabled(state)
+	local newState = (state == true)
+	if deathTpEnabled == newState then
+		refreshStatsUI()
+		return
+	end
+	deathTpEnabled = newState
+	if not deathTpEnabled then
+		deathSavedCFrame = nil
+	elseif LocalPlayer.Character then
+		bindDeathWatcher(LocalPlayer.Character)
+	end
+	refreshStatsUI()
+	pushConsole(
+		deathTpEnabled and "Death TP ATIVADO" or "Death TP DESATIVADO",
+		deathTpEnabled and Color3.fromRGB(110, 255, 165) or Color3.fromRGB(255, 145, 168)
+	)
 end
 
 local function isPositionInsideArena(pos)
@@ -1014,7 +1092,7 @@ local function buildVoidPanel()
 	end
 
 	local panelWidth = 236
-	local expandedHeight = 338
+	local expandedHeight = 364
 	local minimizedHeight = 52
 
 	local darkPurpleBg = Color3.fromRGB(14, 10, 22)
@@ -1033,7 +1111,7 @@ local function buildVoidPanel()
 	local mainFrame = Instance.new("Frame")
 	mainFrame.Name = "MainPanel"
 	mainFrame.Size = UDim2.new(0, panelWidth, 0, expandedHeight)
-	mainFrame.Position = UDim2.new(1, -250, 0.5, -169)
+	mainFrame.Position = UDim2.new(1, -250, 0.5, -182)
 	mainFrame.BackgroundColor3 = darkPurpleBg
 	mainFrame.BackgroundTransparency = 0.05
 	mainFrame.BorderSizePixel = 0
@@ -1195,9 +1273,31 @@ local function buildVoidPanel()
 	sgBtnStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
 	sgBtnStroke.Parent = spamGrabBtn
 
+	local deathTpBtn = Instance.new("TextButton")
+	deathTpBtn.Name = "DeathTpBtn"
+	deathTpBtn.Size = UDim2.new(1, 0, 0, 22)
+	deathTpBtn.Position = UDim2.new(0, 0, 0, 77)
+	deathTpBtn.BackgroundColor3 = Color3.fromRGB(36, 24, 58)
+	deathTpBtn.Text = "DEATH TP  •  DESATIVADO"
+	deathTpBtn.TextColor3 = brightText
+	deathTpBtn.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+	deathTpBtn.TextStrokeTransparency = 0
+	deathTpBtn.Font = Enum.Font.GothamBold
+	deathTpBtn.TextSize = 9
+	deathTpBtn.AutoButtonColor = true
+	deathTpBtn.BorderSizePixel = 0
+	deathTpBtn.Parent = body
+	Instance.new("UICorner", deathTpBtn).CornerRadius = UDim.new(0, 6)
+
+	local dtBtnStroke = Instance.new("UIStroke")
+	dtBtnStroke.Color = Color3.fromRGB(132, 46, 224)
+	dtBtnStroke.Thickness = 1.1
+	dtBtnStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	dtBtnStroke.Parent = deathTpBtn
+
 	local statsGrid = Instance.new("Frame")
 	statsGrid.Size = UDim2.new(1, 0, 0, 50)
-	statsGrid.Position = UDim2.new(0, 0, 0, 78)
+	statsGrid.Position = UDim2.new(0, 0, 0, 103)
 	statsGrid.BackgroundColor3 = darkPurpleCard
 	statsGrid.BackgroundTransparency = 0.08
 	statsGrid.BorderSizePixel = 0
@@ -1248,7 +1348,7 @@ local function buildVoidPanel()
 
 	local resetStatsBtn = Instance.new("TextButton")
 	resetStatsBtn.Size = UDim2.new(1, 0, 0, 22)
-	resetStatsBtn.Position = UDim2.new(0, 0, 0, 132)
+	resetStatsBtn.Position = UDim2.new(0, 0, 0, 157)
 	resetStatsBtn.BackgroundColor3 = Color3.fromRGB(34, 18, 62)
 	resetStatsBtn.Text = "RESETAR ESTATÍSTICAS"
 	resetStatsBtn.TextColor3 = brightText
@@ -1267,16 +1367,16 @@ local function buildVoidPanel()
 	rBtnStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
 	rBtnStroke.Parent = resetStatsBtn
 
-	local friendsBox = createFilterRow(body, 158, "AMIGOS:", "ex: Ank Leo (espaço)", darkPurpleCard, darkPurpleBorder, brightText)
+	local friendsBox = createFilterRow(body, 183, "AMIGOS:", "ex: Ank Leo (espaço)", darkPurpleCard, darkPurpleBorder, brightText)
 	friendsBox.Text = friendsRawText
 
-	local focusBox = createFilterRow(body, 181, "FOCOS:", "ex: Ank (só foca neles)", darkPurpleCard, darkPurpleBorder, brightText)
+	local focusBox = createFilterRow(body, 206, "FOCOS:", "ex: Ank (só foca neles)", darkPurpleCard, darkPurpleBorder, brightText)
 	focusBox.Text = focusRawText
 
 	local consoleBox = Instance.new("Frame")
 	consoleBox.Name = "TerminalBox"
 	consoleBox.Size = UDim2.new(1, 0, 0, 78)
-	consoleBox.Position = UDim2.new(0, 0, 0, 205)
+	consoleBox.Position = UDim2.new(0, 0, 0, 230)
 	consoleBox.BackgroundColor3 = Color3.fromRGB(10, 7, 17)
 	consoleBox.BackgroundTransparency = 0.04
 	consoleBox.BorderSizePixel = 0
@@ -1383,6 +1483,7 @@ local function buildVoidPanel()
 	UI.consoleList = consoleList
 	UI.toggleBtn = toggleBtn
 	UI.spamGrabBtn = spamGrabBtn
+	UI.deathTpBtn = deathTpBtn
 	UI.resetStatsBtn = resetStatsBtn
 	UI.minBtn = minBtn
 	rebuildConsoleRows()
@@ -1929,6 +2030,10 @@ table.insert(consoleEntries, {
 pcall(buildVoidPanel)
 pushConsole("Anti-AFK ativo automático", Color3.fromRGB(198, 175, 255))
 
+if LocalPlayer.Character then
+	bindDeathWatcher(LocalPlayer.Character)
+end
+
 if UI.friendsBox then
 	UI.friendsBox.FocusLost:Connect(function()
 		applyFiltersFromUI(true)
@@ -1955,6 +2060,12 @@ end
 if UI.spamGrabBtn then
 	UI.spamGrabBtn.MouseButton1Click:Connect(function()
 		setSpamGrabEnabled(not spamGrabEnabled)
+	end)
+end
+
+if UI.deathTpBtn then
+	UI.deathTpBtn.MouseButton1Click:Connect(function()
+		setDeathTpEnabled(not deathTpEnabled)
 	end)
 end
 
@@ -1999,6 +2110,9 @@ inputBeganConn = UserInputService.InputBegan:Connect(function(input, gameProcess
 end)
 
 charAddedConn = LocalPlayer.CharacterAdded:Connect(function(newChar)
+	local savedDeathCF = deathTpEnabled and deathSavedCFrame or nil
+	bindDeathWatcher(newChar)
+
 	clearTargetHitboxExpansion()
 	clearTrackedTargetWatch()
 	lockedTarget = nil
@@ -2009,6 +2123,30 @@ charAddedConn = LocalPlayer.CharacterAdded:Connect(function(newChar)
 	cachedTool = nil
 	lastToolCheckClock = 0
 
+	if savedDeathCF then
+		task.spawn(function()
+			local root = newChar:FindFirstChild("HumanoidRootPart") or newChar:WaitForChild("HumanoidRootPart", 5)
+			local hum = newChar:FindFirstChildOfClass("Humanoid") or newChar:WaitForChild("Humanoid", 5)
+			if root then
+				for _ = 1, 10 do
+					if not root or not root.Parent or LocalPlayer.Character ~= newChar then
+						break
+					end
+					pcall(function()
+						if hum and hum.Sit then
+							hum.Sit = false
+						end
+						root.AssemblyLinearVelocity = Vector3.zero
+						root.AssemblyAngularVelocity = Vector3.zero
+						root.CFrame = savedDeathCF
+					end)
+					RunService.Heartbeat:Wait()
+				end
+				pushConsole("Death TP -> local da morte", Color3.fromRGB(110, 255, 165))
+			end
+		end)
+	end
+
 	if autoKillEnabled then
 		updateActiveTimer(os.clock())
 		waitingInArena = GO_TO_ARENA_WHEN_EMPTY
@@ -2018,6 +2156,9 @@ charAddedConn = LocalPlayer.CharacterAdded:Connect(function(newChar)
 			local root = newChar:FindFirstChild("HumanoidRootPart") or newChar:WaitForChild("HumanoidRootPart", 8)
 			local hum = newChar:FindFirstChildOfClass("Humanoid") or newChar:WaitForChild("Humanoid", 8)
 			if autoKillEnabled and root and hum then
+				if savedDeathCF then
+					RunService.Heartbeat:Wait()
+				end
 				lastSessionClock = os.clock()
 				refreshGrabBarCache()
 				local pct = readCachedBarPercent(os.clock())
@@ -2033,4 +2174,4 @@ charAddedConn = LocalPlayer.CharacterAdded:Connect(function(newChar)
 	end
 end)
 
-warn("[VOID AUTO-KILL - QUADRA CORRIGIDA] Carregado com leitura cacheada da barra 100->0 e pausa de 3s. Aperte P no meio da quadra para pegar a posição e R para iniciar/parar.")
+warn("[VOID AUTO-KILL - QUADRA CORRIGIDA] Carregado com Death TP, leitura cacheada da barra 100->0 e pausa de 3s. Aperte P no meio da quadra para pegar a posição e R para iniciar/parar.")
