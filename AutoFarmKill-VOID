@@ -1,0 +1,2036 @@
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local Workspace = game:GetService("Workspace")
+local CoreGui = game:GetService("CoreGui")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local LocalPlayer = Players.LocalPlayer
+local Camera = Workspace.CurrentCamera
+
+-- ==========================================
+-- CONFIGURAÇÕES GERAIS
+-- ==========================================
+local TOGGLE_KEY = Enum.KeyCode.R
+local CAPTURE_POS_KEY = Enum.KeyCode.P
+
+-- Definição da quadra / arena de combate
+local ARENA_CENTER = Vector3.new(102.75, 4.54, -11.05)
+local ARENA_HALF_X = 35
+local ARENA_HALF_Z = 55
+local ARENA_HEIGHT_MARGIN = 20
+local GO_TO_ARENA_WHEN_EMPTY = true
+
+-- Expansão controlada (+5) apenas no alvo focado pelo Target Lock
+local EXPAND_LOCKED_TARGET_HITBOX = true
+local HITBOX_EXPAND_AMOUNT = 5
+local HITBOX_PART_NAME = "VoidFocusedHitbox_5"
+local SHOW_HITBOX_DEBUG = false
+
+-- Target Lock + Movimentos Variados
+local TARGET_LOCK_ENABLED = true
+local VARIED_MOVEMENT_ENABLED = true
+local VARIED_RADIUS = 2.3
+local UP_OFFSET = 1.15
+local POSITION_STEP_INTERVAL = 0.085
+local SPIN_JITTER_DEG = 22
+local LOCK_CAMERA = true
+local BIND_NAME = "VoidAutoKillTargetLock_R"
+
+-- Regra da barra 100 -> 0: pausa de 3 segundos APENAS quando a barra transita de 100 para 0
+local GRAB_PAUSE_ENABLED = true
+local GRAB_KEY = Enum.KeyCode.G
+local GRAB_PAUSE_DURATION = 5.00
+local GRAB_RETRIGGER_COOLDOWN = 0.50
+local GRAB_BAR_NAME_HINT = ""
+local BAR_READ_INTERVAL = 0.08 -- leitura leve da barra já cacheada
+local BAR_CACHE_RESCAN_INTERVAL = 1.50 -- reescaneia a UI só de tempos em tempos
+
+-- Concentração de ataque
+local MAX_ATTACK_RANGE = 120.0
+local CLICK_DELAY = 0.005
+local ACTIVATE_EQUIPPED_TOOL = true
+local CLEAN_CLIENT_VFX = true
+local TARGET_SWITCH_DELAY = 0.01
+
+-- ==========================================
+-- ESTADO INTERNO
+-- ==========================================
+local autoKillEnabled = false
+local spamGrabEnabled = false
+local waitingInArena = false
+local targetLockActive = false
+local lockedTarget = nil
+local isSwitchingTarget = false
+local savedAutoRotate = nil
+
+local grabPauseUntil = 0
+local lastGrabTriggerClock = -math.huge
+local isCurrentlyGrabPaused = false
+
+local wasBarAtFull = false
+local lastBarReadClock = 0
+local lastBarCacheScanClock = 0
+local cachedBarLabel = nil
+local cachedBarAttrOwner = nil
+local cachedBarAttrName = nil
+
+local activeHitboxPart = nil
+local activeHitboxWeld = nil
+local activeSelectionBox = nil
+
+local rng = Random.new()
+local currentSpotIndex = 1
+local nextSpotClock = 0
+local currentSpinOffset = 0
+
+local lastClickTime = 0
+local cachedTool = nil
+local lastToolCheckClock = 0
+
+local hbConn = nil
+local fxConn = nil
+local inputBeganConn = nil
+local charAddedConn = nil
+local antiAfkConn = nil
+local spamGrabThread = nil
+local cachedGrabRemote = nil
+local lastGrabLookupClock = 0
+
+local TACTICAL_SPOTS = {
+	"BACK",
+	"FRONT",
+	"LEFT",
+	"RIGHT",
+	"UP",
+}
+
+-- ==========================================
+-- AMIGOS E FOCOS
+-- ==========================================
+local friendTokens = {}
+local focusTokens = {}
+local hasFocusFilter = false
+local friendsRawText = ""
+local focusRawText = ""
+
+local function parseSpaceSeparatedTokens(rawText)
+	local list = {}
+	local seen = {}
+	if type(rawText) == "string" then
+		for token in string.gmatch(rawText, "%S+") do
+			local key = string.lower(token)
+			if not seen[key] then
+				seen[key] = true
+				table.insert(list, key)
+			end
+		end
+	end
+	return list
+end
+
+local function isPlayerMatchedByTokens(player, tokens)
+	if not player or not tokens or #tokens == 0 then
+		return false
+	end
+	local uName = string.lower(player.Name or "")
+	local dName = string.lower(player.DisplayName or "")
+	for _, tok in ipairs(tokens) do
+		if tok ~= "" then
+			if (uName ~= "" and string.find(uName, tok, 1, true) ~= nil)
+				or (dName ~= "" and string.find(dName, tok, 1, true) ~= nil) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function isFriendPlayer(player)
+	return isPlayerMatchedByTokens(player, friendTokens)
+end
+
+local function isFocusPlayer(player)
+	return isPlayerMatchedByTokens(player, focusTokens)
+end
+
+local function countMatchedPlayersInServer(tokens)
+	if not tokens or #tokens == 0 then
+		return 0
+	end
+	local count = 0
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer and isPlayerMatchedByTokens(plr, tokens) then
+			count += 1
+		end
+	end
+	return count
+end
+
+local function getNearbyFriendPositions(centerPos, radius)
+	local positions = {}
+	if not centerPos or #friendTokens == 0 then
+		return positions
+	end
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer and isFriendPlayer(plr) then
+			local pChar = plr.Character
+			local pRoot = pChar and pChar:FindFirstChild("HumanoidRootPart")
+			if pRoot and (pRoot.Position - centerPos).Magnitude <= radius then
+				table.insert(positions, pRoot.Position)
+			end
+		end
+	end
+	return positions
+end
+
+-- ==========================================
+-- ESTATÍSTICAS E PAINEL
+-- ==========================================
+local killCount = 0
+local activeElapsedSeconds = 0
+local totalKillDurationSeconds = 0
+local lastSessionClock = nil
+local firstHitClockByPlayer = {}
+local trackedTargetName = nil
+local trackedTargetHum = nil
+local trackedTargetDiedConn = nil
+local consoleEntries = {}
+local MAX_CONSOLE_ENTRIES = 120
+
+local UI = {
+	gui = nil,
+	frame = nil,
+	body = nil,
+	statusDot = nil,
+	statusLbl = nil,
+	killsVal = nil,
+	timeVal = nil,
+	avgVal = nil,
+	friendsBox = nil,
+	focusBox = nil,
+	consoleScroll = nil,
+	consoleList = nil,
+	toggleBtn = nil,
+	spamGrabBtn = nil,
+	resetStatsBtn = nil,
+	minBtn = nil,
+	minimized = false,
+}
+
+local function formatDuration(sec)
+	local total = math.max(0, math.floor(sec or 0))
+	local h = math.floor(total / 3600)
+	local m = math.floor((total % 3600) / 60)
+	local s = total % 60
+	if h > 0 then
+		return string.format("%02d:%02d:%02d", h, m, s)
+	end
+	return string.format("%02d:%02d", m, s)
+end
+
+local function createLogRow(parent, idx, entry, lineHeight)
+	local row = Instance.new("TextLabel")
+	row.Name = "Log_" .. tostring(idx)
+	row.Size = UDim2.new(1, -6, 0, lineHeight)
+	row.BackgroundTransparency = 1
+	row.Text = entry.text
+	row.TextColor3 = entry.color or Color3.fromRGB(245, 238, 255)
+	row.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+	row.TextStrokeTransparency = 0.25
+	row.Font = Enum.Font.GothamBold
+	row.TextSize = 10
+	row.TextXAlignment = Enum.TextXAlignment.Left
+	row.TextYAlignment = Enum.TextYAlignment.Center
+	row.TextTruncate = Enum.TextTruncate.AtEnd
+	row.Parent = parent
+	return row
+end
+
+local function rebuildConsoleRows()
+	local scroll = UI.consoleScroll
+	local list = UI.consoleList
+	if not scroll or not list then
+		return
+	end
+
+	for _, child in ipairs(scroll:GetChildren()) do
+		if child:IsA("TextLabel") then
+			child:Destroy()
+		end
+	end
+
+	local lineHeight = 15
+	local totalHeight = 0
+
+	for idx, entry in ipairs(consoleEntries) do
+		createLogRow(scroll, idx, entry, lineHeight)
+		totalHeight += lineHeight
+	end
+
+	local canvasY = math.max(scroll.AbsoluteSize.Y, totalHeight + 6)
+	scroll.CanvasSize = UDim2.new(0, 0, 0, canvasY)
+
+	task.defer(function()
+		if scroll and scroll.Parent then
+			local maxScroll = math.max(0, scroll.CanvasSize.Y.Offset - scroll.AbsoluteSize.Y)
+			if maxScroll > 0 then
+				scroll.CanvasPosition = Vector2.new(0, maxScroll)
+			end
+		end
+	end)
+end
+
+local function pushConsole(msg, colorOverride)
+	local scroll = UI.consoleScroll
+	local wasAtBottom = true
+	if scroll then
+		local maxScroll = math.max(0, scroll.CanvasSize.Y.Offset - scroll.AbsoluteSize.Y)
+		wasAtBottom = (maxScroll - scroll.CanvasPosition.Y) <= 18
+	end
+
+	local stamp = os.date("%H:%M:%S")
+	table.insert(consoleEntries, {
+		text = string.format("[%s] %s", stamp, tostring(msg)),
+		color = colorOverride or Color3.fromRGB(245, 238, 255),
+	})
+	while #consoleEntries > MAX_CONSOLE_ENTRIES do
+		table.remove(consoleEntries, 1)
+	end
+
+	if scroll and UI.consoleList then
+		for _, child in ipairs(scroll:GetChildren()) do
+			if child:IsA("TextLabel") then
+				child:Destroy()
+			end
+		end
+
+		local lineHeight = 15
+		local totalHeight = 0
+		for idx, entry in ipairs(consoleEntries) do
+			createLogRow(scroll, idx, entry, lineHeight)
+			totalHeight += lineHeight
+		end
+
+		local canvasY = math.max(scroll.AbsoluteSize.Y, totalHeight + 6)
+		scroll.CanvasSize = UDim2.new(0, 0, 0, canvasY)
+
+		if wasAtBottom then
+			task.defer(function()
+				if scroll and scroll.Parent then
+					local mScroll = math.max(0, scroll.CanvasSize.Y.Offset - scroll.AbsoluteSize.Y)
+					scroll.CanvasPosition = Vector2.new(0, mScroll)
+				end
+			end)
+		end
+	end
+end
+
+-- ==========================================
+-- DETECÇÃO LEVE PELA BARRA 100 -> 0 (COM CACHE)
+-- ==========================================
+local function isOurOwnPanelObject(inst)
+	if not UI.gui then
+		return false
+	end
+	return inst == UI.gui or inst:IsDescendantOf(UI.gui)
+end
+
+local function parseFractionPercent(rawStr)
+	if type(rawStr) ~= "string" then
+		return nil
+	end
+	local clean = string.gsub(rawStr, "%s+", "")
+	local curStr, maxStr = string.match(clean, "^([%-]?%d+%.?%d*)/([%-]?%d+%.?%d*)$")
+	if curStr and maxStr then
+		local curVal = tonumber(curStr)
+		local maxVal = tonumber(maxStr)
+		if curVal and maxVal and maxVal > 0 then
+			return math.clamp((curVal / maxVal) * 100, 0, 100)
+		end
+	end
+	return nil
+end
+
+local function refreshGrabBarCache()
+	cachedBarLabel = nil
+	cachedBarAttrOwner = nil
+	cachedBarAttrName = nil
+
+	local hintLower = string.lower(GRAB_BAR_NAME_HINT or "")
+	local bestScore = -1
+
+	local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	if playerGui then
+		for _, desc in ipairs(playerGui:GetDescendants()) do
+			if not isOurOwnPanelObject(desc) and desc:IsA("TextLabel") then
+				if parseFractionPercent(desc.Text) ~= nil then
+					local score = 10
+					if hintLower ~= "" and string.find(string.lower(desc:GetFullName()), hintLower, 1, true) ~= nil then
+						score += 20
+					end
+					if score > bestScore then
+						bestScore = score
+						cachedBarLabel = desc
+					end
+				end
+			end
+		end
+	end
+
+	if not cachedBarLabel then
+		for attrName, attrVal in pairs(LocalPlayer:GetAttributes()) do
+			local lowerName = string.lower(tostring(attrName))
+			if string.find(lowerName, "grab", 1, true) ~= nil or (hintLower ~= "" and string.find(lowerName, hintLower, 1, true) ~= nil) then
+				if type(attrVal) == "number" and attrVal >= 0 and attrVal <= 100 then
+					cachedBarAttrOwner = LocalPlayer
+					cachedBarAttrName = attrName
+					return
+				end
+			end
+		end
+	end
+end
+
+local function readCachedBarPercent(now)
+	if (now - lastBarCacheScanClock) >= BAR_CACHE_RESCAN_INTERVAL
+		or (cachedBarLabel and not cachedBarLabel.Parent) then
+		lastBarCacheScanClock = now
+		refreshGrabBarCache()
+	end
+
+	if cachedBarLabel and cachedBarLabel.Parent then
+		return parseFractionPercent(cachedBarLabel.Text)
+	end
+
+	if cachedBarAttrOwner and cachedBarAttrName then
+		local val = cachedBarAttrOwner:GetAttribute(cachedBarAttrName)
+		if type(val) == "number" then
+			return math.clamp(val, 0, 100)
+		end
+	end
+
+	return nil
+end
+
+local function resetGrabBarTracker()
+	grabPauseUntil = 0
+	lastGrabTriggerClock = -math.huge
+	isCurrentlyGrabPaused = false
+	lastBarReadClock = 0
+	lastBarCacheScanClock = os.clock()
+	refreshGrabBarCache()
+	local pct = readCachedBarPercent(os.clock())
+	wasBarAtFull = (pct ~= nil and pct >= 99)
+end
+
+local function restoreCamera()
+	if not Camera then
+		Camera = Workspace.CurrentCamera
+	end
+	if Camera then
+		Camera.CameraType = Enum.CameraType.Custom
+		local myHum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+		if myHum then
+			Camera.CameraSubject = myHum
+		end
+	end
+end
+
+local function applyGrabPausePose()
+	local myChar = LocalPlayer.Character
+	local myHum = myChar and myChar:FindFirstChildOfClass("Humanoid")
+	local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
+	if myHum then
+		if savedAutoRotate == nil then
+			savedAutoRotate = myHum.AutoRotate
+		end
+		myHum.AutoRotate = false
+	end
+	if myRoot then
+		myRoot.AssemblyLinearVelocity = Vector3.zero
+		myRoot.AssemblyAngularVelocity = Vector3.zero
+	end
+end
+
+local function refreshStatsUI()
+	if UI.killsVal then
+		UI.killsVal.Text = tostring(killCount)
+	end
+	if UI.timeVal then
+		UI.timeVal.Text = formatDuration(activeElapsedSeconds)
+	end
+	if UI.avgVal then
+		if killCount > 0 and totalKillDurationSeconds > 0 then
+			local avg = totalKillDurationSeconds / killCount
+			UI.avgVal.Text = string.format("%.1fs", avg)
+		else
+			UI.avgVal.Text = "--"
+		end
+	end
+	if UI.statusLbl then
+		if not autoKillEnabled then
+			UI.statusLbl.Text = "OFF"
+			UI.statusLbl.TextColor3 = Color3.fromRGB(255, 130, 155)
+			if UI.statusDot then
+				UI.statusDot.BackgroundColor3 = Color3.fromRGB(235, 75, 105)
+			end
+		elseif isCurrentlyGrabPaused and os.clock() < grabPauseUntil then
+			UI.statusLbl.Text = "GRAB (3s)"
+			UI.statusLbl.TextColor3 = Color3.fromRGB(255, 220, 110)
+			if UI.statusDot then
+				UI.statusDot.BackgroundColor3 = Color3.fromRGB(255, 200, 60)
+			end
+		elseif waitingInArena then
+			UI.statusLbl.Text = hasFocusFilter and "FOCO QUADRA" or "QUADRA"
+			UI.statusLbl.TextColor3 = Color3.fromRGB(215, 155, 255)
+			if UI.statusDot then
+				UI.statusDot.BackgroundColor3 = Color3.fromRGB(175, 95, 255)
+			end
+		else
+			local alvoNome = lockedTarget and lockedTarget.Name or "ALVO"
+			UI.statusLbl.Text = "FARM: " .. alvoNome
+			UI.statusLbl.TextColor3 = Color3.fromRGB(120, 255, 175)
+			if UI.statusDot then
+				UI.statusDot.BackgroundColor3 = Color3.fromRGB(65, 235, 130)
+			end
+		end
+	end
+	if UI.toggleBtn then
+		UI.toggleBtn.Text = autoKillEnabled and "ATIVADO  •  [R]" or "DESATIVADO  •  [R]"
+		UI.toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+		UI.toggleBtn.BackgroundColor3 = autoKillEnabled and Color3.fromRGB(92, 24, 178) or Color3.fromRGB(36, 24, 58)
+	end
+	if UI.spamGrabBtn then
+		UI.spamGrabBtn.Text = spamGrabEnabled and "SPAM GRAB  •  ATIVADO" or "SPAM GRAB  •  DESATIVADO"
+		UI.spamGrabBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+		UI.spamGrabBtn.BackgroundColor3 = spamGrabEnabled and Color3.fromRGB(92, 24, 178) or Color3.fromRGB(36, 24, 58)
+	end
+end
+
+local function getRoot(character)
+	return character and character:FindFirstChild("HumanoidRootPart")
+end
+
+local function getHumanoid(character)
+	return character and character:FindFirstChildOfClass("Humanoid")
+end
+
+local function getHead(character)
+	return character and character:FindFirstChild("Head")
+end
+
+local function isPositionInsideArena(pos)
+	if not pos then
+		return false
+	end
+	local dx = math.abs(pos.X - ARENA_CENTER.X)
+	local dy = math.abs(pos.Y - ARENA_CENTER.Y)
+	local dz = math.abs(pos.Z - ARENA_CENTER.Z)
+	return (dx <= ARENA_HALF_X) and (dz <= ARENA_HALF_Z) and (dy <= ARENA_HEIGHT_MARGIN)
+end
+
+local function isTargetValid(player)
+	if not player or player == LocalPlayer then
+		return false
+	end
+	if isFriendPlayer(player) then
+		return false
+	end
+	if hasFocusFilter and not isFocusPlayer(player) then
+		return false
+	end
+	if player:GetAttribute("RespawnInArena") == true then
+		return false
+	end
+
+	local char = player.Character
+	local hum = getHumanoid(char)
+	local root = getRoot(char)
+
+	if not char or not hum or not root then
+		return false
+	end
+	if hum.Health <= 0 then
+		return false
+	end
+	if not isPositionInsideArena(root.Position) then
+		return false
+	end
+
+	return true
+end
+
+local function findNearestTargetInArena(excludePlayer)
+	local myChar = LocalPlayer.Character
+	local myRoot = getRoot(myChar)
+	local referencePos = myRoot and myRoot.Position or ARENA_CENTER
+
+	local bestPlayer = nil
+	local shortestDist = math.huge
+
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= excludePlayer and isTargetValid(player) then
+			local targetRoot = getRoot(player.Character)
+			local dist = (targetRoot.Position - referencePos).Magnitude
+			if dist < shortestDist then
+				shortestDist = dist
+				bestPlayer = player
+			end
+		end
+	end
+
+	return bestPlayer
+end
+
+local function clearTargetHitboxExpansion()
+	if activeSelectionBox then
+		pcall(function()
+			activeSelectionBox:Destroy()
+		end)
+		activeSelectionBox = nil
+	end
+	if activeHitboxWeld then
+		pcall(function()
+			activeHitboxWeld:Destroy()
+		end)
+		activeHitboxWeld = nil
+	end
+	if activeHitboxPart then
+		pcall(function()
+			activeHitboxPart:Destroy()
+		end)
+		activeHitboxPart = nil
+	end
+end
+
+local function applyTargetHitboxExpansion(targetPlayer)
+	clearTargetHitboxExpansion()
+
+	if not EXPAND_LOCKED_TARGET_HITBOX or not targetPlayer or isFriendPlayer(targetPlayer) then
+		return
+	end
+
+	local char = targetPlayer.Character
+	local root = getRoot(char)
+	if not char or not root or not isPositionInsideArena(root.Position) then
+		return
+	end
+
+	local box = Instance.new("Part")
+	box.Name = HITBOX_PART_NAME
+	box.Size = root.Size + Vector3.new(HITBOX_EXPAND_AMOUNT, HITBOX_EXPAND_AMOUNT, HITBOX_EXPAND_AMOUNT)
+	box.CFrame = root.CFrame
+	box.Transparency = 1
+	box.CanCollide = false
+	box.CanTouch = false
+	box.CanQuery = true
+	box.Massless = true
+	box.Anchored = false
+	box.Parent = char
+
+	local weld = Instance.new("WeldConstraint")
+	weld.Part0 = root
+	weld.Part1 = box
+	weld.Parent = box
+
+	if SHOW_HITBOX_DEBUG then
+		local sel = Instance.new("SelectionBox")
+		sel.Adornee = box
+		sel.Color3 = Color3.fromRGB(160, 40, 255)
+		sel.LineThickness = 0.03
+		sel.Parent = box
+		activeSelectionBox = sel
+	end
+
+	activeHitboxPart = box
+	activeHitboxWeld = weld
+end
+
+local function clearTrackedTargetWatch()
+	if trackedTargetDiedConn then
+		pcall(function()
+			trackedTargetDiedConn:Disconnect()
+		end)
+		trackedTargetDiedConn = nil
+	end
+	trackedTargetHum = nil
+	trackedTargetName = nil
+end
+
+local function markFirstHitOnTarget(targetPlayer, now)
+	if not targetPlayer then
+		return
+	end
+	if firstHitClockByPlayer[targetPlayer] == nil then
+		firstHitClockByPlayer[targetPlayer] = now or os.clock()
+	end
+end
+
+local function registerKill(victimPlayer, victimName)
+	local now = os.clock()
+	local startHit = victimPlayer and firstHitClockByPlayer[victimPlayer] or nil
+	if startHit ~= nil and now >= startHit then
+		local elapsedForKill = math.clamp(now - startHit, 0.05, 600)
+		totalKillDurationSeconds += elapsedForKill
+	end
+	if victimPlayer then
+		firstHitClockByPlayer[victimPlayer] = nil
+	end
+
+	killCount += 1
+	pushConsole("Kill #" .. tostring(killCount) .. (victimName and (" -> " .. victimName) or ""), Color3.fromRGB(110, 255, 165))
+	refreshStatsUI()
+end
+
+local function bindTargetKillWatcher(targetPlayer)
+	clearTrackedTargetWatch()
+	if not targetPlayer then
+		return
+	end
+	trackedTargetName = targetPlayer.Name
+	local hum = targetPlayer.Character and targetPlayer.Character:FindFirstChildOfClass("Humanoid")
+	trackedTargetHum = hum
+	if hum then
+		trackedTargetDiedConn = hum.Died:Connect(function()
+			if autoKillEnabled and trackedTargetName then
+				local nameCopy = trackedTargetName
+				local plrRef = targetPlayer
+				clearTrackedTargetWatch()
+				registerKill(plrRef, nameCopy)
+			end
+		end)
+	end
+end
+
+local function engageTargetLock(target)
+	waitingInArena = false
+	lockedTarget = target
+	targetLockActive = TARGET_LOCK_ENABLED and (target ~= nil)
+	nextSpotClock = 0
+	currentSpinOffset = 0
+	if target then
+		if firstHitClockByPlayer[target] == nil then
+			firstHitClockByPlayer[target] = os.clock()
+		end
+		bindTargetKillWatcher(target)
+		pushConsole("Lock em: " .. target.Name, Color3.fromRGB(220, 180, 255))
+	else
+		clearTrackedTargetWatch()
+	end
+	if targetLockActive then
+		applyTargetHitboxExpansion(target)
+	else
+		clearTargetHitboxExpansion()
+	end
+	refreshStatsUI()
+end
+
+local function enterArenaStandby(reasonText)
+	if waitingInArena and lockedTarget == nil then
+		return
+	end
+	clearTrackedTargetWatch()
+	lockedTarget = nil
+	targetLockActive = false
+	clearTargetHitboxExpansion()
+	waitingInArena = true
+	refreshStatsUI()
+	if reasonText then
+		pushConsole("Aguardando na quadra", Color3.fromRGB(205, 185, 255))
+		warn("[VOID AUTO-KILL] " .. reasonText .. " — indo/aguardando dentro da quadra.")
+	end
+end
+
+local function triggerGrabThreeSecondPause(reasonLabel, now)
+	if not GRAB_PAUSE_ENABLED or not autoKillEnabled then
+		return
+	end
+	local t = now or os.clock()
+	if isCurrentlyGrabPaused and t < grabPauseUntil then
+		return
+	end
+	if (t - lastGrabTriggerClock) < GRAB_RETRIGGER_COOLDOWN then
+		return
+	end
+
+	lastGrabTriggerClock = t
+	wasBarAtFull = false
+	grabPauseUntil = t + GRAB_PAUSE_DURATION
+	isCurrentlyGrabPaused = true
+	restoreCamera()
+	applyGrabPausePose()
+	pushConsole(tostring(reasonLabel) .. " -> pausa 3s", Color3.fromRGB(255, 220, 110))
+	refreshStatsUI()
+end
+
+local function finishGrabThreeSecondPause()
+	isCurrentlyGrabPaused = false
+	grabPauseUntil = 0
+	isSwitchingTarget = false
+	nextSpotClock = 0
+	lastClickTime = 0
+
+	local myHum = getHumanoid(LocalPlayer.Character)
+	if myHum then
+		myHum.AutoRotate = false
+		if myHum.Sit then
+			myHum.Sit = false
+		end
+	end
+
+	pushConsole("3s concluídos -> voltando a atacar", Color3.fromRGB(110, 255, 165))
+	refreshStatsUI()
+end
+
+local function updateGrabBarPause(now)
+	local t = now or os.clock()
+
+	if GRAB_PAUSE_ENABLED and autoKillEnabled and (t - lastBarReadClock) >= BAR_READ_INTERVAL then
+		lastBarReadClock = t
+		local pct = readCachedBarPercent(t)
+		if pct ~= nil then
+			if pct >= 99 then
+				wasBarAtFull = true
+			elseif wasBarAtFull and pct <= 1 then
+				if not isCurrentlyGrabPaused then
+					triggerGrabThreeSecondPause("Barra 100->0", t)
+				end
+				wasBarAtFull = false
+			end
+		end
+	end
+
+	if isCurrentlyGrabPaused then
+		if t < grabPauseUntil then
+			applyGrabPausePose()
+			return true
+		else
+			finishGrabThreeSecondPause()
+			return false
+		end
+	end
+
+	return false
+end
+
+-- ==========================================
+-- SPAM GRAB (PAINEL VOID)
+-- ==========================================
+local function getGrabRemoteFast()
+	if cachedGrabRemote and cachedGrabRemote.Parent then
+		return cachedGrabRemote
+	end
+	local now = os.clock()
+	if (now - lastGrabLookupClock) < 0.5 then
+		return cachedGrabRemote
+	end
+	lastGrabLookupClock = now
+
+	local ok, found = pcall(function()
+		local direct = ReplicatedStorage:FindFirstChild("CombatService", true)
+		if direct then
+			local rf = direct:FindFirstChild("RF")
+			local grab = rf and rf:FindFirstChild("Grab")
+			if grab then
+				return grab
+			end
+		end
+		for _, desc in ipairs(ReplicatedStorage:GetDescendants()) do
+			if desc.Name == "Grab" and (desc:IsA("RemoteFunction") or desc:IsA("RemoteEvent")) then
+				return desc
+			end
+		end
+		return nil
+	end)
+	if ok and found then
+		cachedGrabRemote = found
+	end
+	return cachedGrabRemote
+end
+
+local function fireSingleSpamGrab()
+	local remote = getGrabRemoteFast()
+	if not remote then
+		return
+	end
+
+	local validLocked = (lockedTarget and lockedTarget ~= LocalPlayer and not isFriendPlayer(lockedTarget)) and lockedTarget or nil
+	local targetChar = validLocked and validLocked.Character or nil
+	local targetRoot = targetChar and targetChar:FindFirstChild("HumanoidRootPart") or nil
+
+	pcall(function()
+		if remote:IsA("RemoteFunction") then
+			task.spawn(function()
+				if validLocked and targetChar and targetRoot then
+					local ok1 = pcall(function()
+						remote:InvokeServer(targetChar)
+					end)
+					if not ok1 then
+						pcall(function()
+							remote:InvokeServer()
+						end)
+					end
+				else
+					remote:InvokeServer()
+				end
+			end)
+		elseif remote:IsA("RemoteEvent") then
+			if validLocked and targetChar then
+				remote:FireServer(targetChar)
+			else
+				remote:FireServer()
+			end
+		end
+	end)
+end
+
+local function setSpamGrabEnabled(state)
+	local newState = (state == true)
+	if spamGrabEnabled == newState then
+		refreshStatsUI()
+		return
+	end
+
+	spamGrabEnabled = newState
+	refreshStatsUI()
+
+	if spamGrabEnabled then
+		pushConsole("Spam Grab ATIVADO", Color3.fromRGB(110, 255, 165))
+		if spamGrabThread then
+			pcall(function()
+				task.cancel(spamGrabThread)
+			end)
+			spamGrabThread = nil
+		end
+		spamGrabThread = task.spawn(function()
+			while spamGrabEnabled do
+				fireSingleSpamGrab()
+				task.wait(0.03)
+			end
+		end)
+	else
+		if spamGrabThread then
+			pcall(function()
+				task.cancel(spamGrabThread)
+			end)
+			spamGrabThread = nil
+		end
+		pushConsole("Spam Grab DESATIVADO", Color3.fromRGB(255, 145, 168))
+	end
+end
+
+local function getGuiParent()
+	local ok, res = pcall(function()
+		local probe = Instance.new("ScreenGui")
+		probe.Name = "VoidAutoKillGuiProbe"
+		probe.Parent = CoreGui
+		probe:Destroy()
+		return CoreGui
+	end)
+	if ok and res then
+		return res
+	end
+	return LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 5)
+end
+
+local function applyReadableText(lbl, strokeTrans)
+	if not lbl then
+		return
+	end
+	lbl.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+	lbl.TextStrokeTransparency = strokeTrans or 0.1
+end
+
+local function addDivider(parent, pos, size)
+	local div = Instance.new("Frame")
+	div.Size = size
+	div.Position = pos
+	div.BackgroundColor3 = Color3.fromRGB(92, 32, 168)
+	div.BackgroundTransparency = 0.35
+	div.BorderSizePixel = 0
+	div.Parent = parent
+	return div
+end
+
+local function createFilterRow(parent, yPos, tagStr, placeholderStr, darkPurpleCard, darkPurpleBorder, brightText)
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, 0, 0, 20)
+	row.Position = UDim2.new(0, 0, 0, yPos)
+	row.BackgroundColor3 = darkPurpleCard
+	row.BackgroundTransparency = 0.12
+	row.BorderSizePixel = 0
+	row.Parent = parent
+	Instance.new("UICorner", row).CornerRadius = UDim.new(0, 5)
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = darkPurpleBorder
+	stroke.Thickness = 1
+	stroke.Transparency = 0.2
+	stroke.Parent = row
+
+	local tagLbl = Instance.new("TextLabel")
+	tagLbl.Size = UDim2.new(0, 52, 1, 0)
+	tagLbl.Position = UDim2.new(0, 6, 0, 0)
+	tagLbl.BackgroundTransparency = 1
+	tagLbl.Text = tagStr
+	tagLbl.TextColor3 = Color3.fromRGB(205, 172, 255)
+	tagLbl.Font = Enum.Font.GothamBold
+	tagLbl.TextSize = 8
+	tagLbl.TextXAlignment = Enum.TextXAlignment.Left
+	tagLbl.Parent = row
+	applyReadableText(tagLbl, 0.15)
+
+	local box = Instance.new("TextBox")
+	box.Size = UDim2.new(1, -62, 1, -2)
+	box.Position = UDim2.new(0, 58, 0, 1)
+	box.BackgroundTransparency = 1
+	box.Text = ""
+	box.PlaceholderText = placeholderStr
+	box.PlaceholderColor3 = Color3.fromRGB(132, 112, 168)
+	box.TextColor3 = brightText
+	box.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+	box.TextStrokeTransparency = 0.25
+	box.Font = Enum.Font.GothamBold
+	box.TextSize = 9
+	box.TextXAlignment = Enum.TextXAlignment.Left
+	box.ClearTextOnFocus = false
+	box.TextTruncate = Enum.TextTruncate.AtEnd
+	box.Parent = row
+
+	return box
+end
+
+local function buildVoidPanel()
+	local parent = getGuiParent()
+	if not parent then
+		return
+	end
+
+	local existing = parent:FindFirstChild("VoidAutoKillKillPanel")
+	if existing then
+		existing:Destroy()
+	end
+
+	local panelWidth = 236
+	local expandedHeight = 338
+	local minimizedHeight = 52
+
+	local darkPurpleBg = Color3.fromRGB(14, 10, 22)
+	local darkPurpleCard = Color3.fromRGB(24, 17, 38)
+	local darkPurpleBorder = Color3.fromRGB(106, 28, 198)
+	local accentPurple = Color3.fromRGB(184, 118, 255)
+	local brightText = Color3.fromRGB(255, 255, 255)
+	local labelText = Color3.fromRGB(214, 198, 244)
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "VoidAutoKillKillPanel"
+	gui.ResetOnSpawn = false
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	gui.Parent = parent
+
+	local mainFrame = Instance.new("Frame")
+	mainFrame.Name = "MainPanel"
+	mainFrame.Size = UDim2.new(0, panelWidth, 0, expandedHeight)
+	mainFrame.Position = UDim2.new(1, -250, 0.5, -169)
+	mainFrame.BackgroundColor3 = darkPurpleBg
+	mainFrame.BackgroundTransparency = 0.05
+	mainFrame.BorderSizePixel = 0
+	mainFrame.Active = true
+	mainFrame.Parent = gui
+	Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 8)
+
+	local mainGrad = Instance.new("UIGradient")
+	mainGrad.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Color3.fromRGB(24, 15, 40)),
+		ColorSequenceKeypoint.new(0.55, Color3.fromRGB(15, 11, 24)),
+		ColorSequenceKeypoint.new(1, Color3.fromRGB(11, 8, 18)),
+	})
+	mainGrad.Rotation = 90
+	mainGrad.Parent = mainFrame
+
+	local mainStroke = Instance.new("UIStroke")
+	mainStroke.Color = darkPurpleBorder
+	mainStroke.Thickness = 1.6
+	mainStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	mainStroke.Parent = mainFrame
+
+	local topBar = Instance.new("Frame")
+	topBar.Name = "Header"
+	topBar.Size = UDim2.new(1, -12, 0, 28)
+	topBar.Position = UDim2.new(0, 6, 0, 6)
+	topBar.BackgroundColor3 = darkPurpleCard
+	topBar.BackgroundTransparency = 0.08
+	topBar.BorderSizePixel = 0
+	topBar.Parent = mainFrame
+	Instance.new("UICorner", topBar).CornerRadius = UDim.new(0, 6)
+
+	local topStroke = Instance.new("UIStroke")
+	topStroke.Color = darkPurpleBorder
+	topStroke.Thickness = 1.1
+	topStroke.Parent = topBar
+
+	local titleLbl = Instance.new("TextLabel")
+	titleLbl.Name = "Title"
+	titleLbl.Size = UDim2.new(1, -30, 1, 0)
+	titleLbl.Position = UDim2.new(0, 8, 0, 0)
+	titleLbl.BackgroundTransparency = 1
+	titleLbl.Text = "AUTOFARM KILL - VOID"
+	titleLbl.TextColor3 = accentPurple
+	titleLbl.Font = Enum.Font.GothamBlack
+	titleLbl.TextSize = 11
+	titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+	titleLbl.Parent = topBar
+	applyReadableText(titleLbl, 0.05)
+
+	local minBtn = Instance.new("TextButton")
+	minBtn.Name = "MinimizeBtn"
+	minBtn.Size = UDim2.new(0, 20, 0, 20)
+	minBtn.Position = UDim2.new(1, -24, 0.5, -10)
+	minBtn.BackgroundColor3 = Color3.fromRGB(46, 28, 74)
+	minBtn.Text = "-"
+	minBtn.TextColor3 = brightText
+	minBtn.Font = Enum.Font.GothamBlack
+	minBtn.TextSize = 13
+	minBtn.BorderSizePixel = 0
+	minBtn.Parent = topBar
+	Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 4)
+	applyReadableText(minBtn, 0)
+
+	local body = Instance.new("Frame")
+	body.Name = "Body"
+	body.Size = UDim2.new(1, -12, 1, -54)
+	body.Position = UDim2.new(0, 6, 0, 38)
+	body.BackgroundTransparency = 1
+	body.Parent = mainFrame
+
+	local statusBar = Instance.new("Frame")
+	statusBar.Name = "StatusBar"
+	statusBar.Size = UDim2.new(1, 0, 0, 20)
+	statusBar.Position = UDim2.new(0, 0, 0, 0)
+	statusBar.BackgroundColor3 = darkPurpleCard
+	statusBar.BackgroundTransparency = 0.15
+	statusBar.BorderSizePixel = 0
+	statusBar.Parent = body
+	Instance.new("UICorner", statusBar).CornerRadius = UDim.new(0, 5)
+	local stStroke = Instance.new("UIStroke")
+	stStroke.Color = darkPurpleBorder
+	stStroke.Thickness = 1
+	stStroke.Transparency = 0.25
+	stStroke.Parent = statusBar
+
+	local statusDot = Instance.new("Frame")
+	statusDot.Size = UDim2.new(0, 8, 0, 8)
+	statusDot.Position = UDim2.new(0, 8, 0.5, -4)
+	statusDot.BackgroundColor3 = Color3.fromRGB(235, 75, 105)
+	statusDot.BorderSizePixel = 0
+	statusDot.Parent = statusBar
+	Instance.new("UICorner", statusDot).CornerRadius = UDim.new(1, 0)
+
+	local statusTag = Instance.new("TextLabel")
+	statusTag.Size = UDim2.new(0, 52, 1, 0)
+	statusTag.Position = UDim2.new(0, 21, 0, 0)
+	statusTag.BackgroundTransparency = 1
+	statusTag.Text = "STATUS:"
+	statusTag.TextColor3 = labelText
+	statusTag.Font = Enum.Font.GothamBold
+	statusTag.TextSize = 9
+	statusTag.TextXAlignment = Enum.TextXAlignment.Left
+	statusTag.Parent = statusBar
+	applyReadableText(statusTag, 0.1)
+
+	local statusLbl = Instance.new("TextLabel")
+	statusLbl.Size = UDim2.new(1, -78, 1, 0)
+	statusLbl.Position = UDim2.new(0, 72, 0, 0)
+	statusLbl.BackgroundTransparency = 1
+	statusLbl.Text = "OFF"
+	statusLbl.TextColor3 = Color3.fromRGB(255, 130, 155)
+	statusLbl.Font = Enum.Font.GothamBlack
+	statusLbl.TextSize = 9
+	statusLbl.TextXAlignment = Enum.TextXAlignment.Right
+	statusLbl.Parent = statusBar
+	applyReadableText(statusLbl, 0.1)
+
+	local toggleBtn = Instance.new("TextButton")
+	toggleBtn.Size = UDim2.new(1, 0, 0, 24)
+	toggleBtn.Position = UDim2.new(0, 0, 0, 24)
+	toggleBtn.BackgroundColor3 = Color3.fromRGB(36, 24, 58)
+	toggleBtn.Text = "DESATIVADO  •  [R]"
+	toggleBtn.TextColor3 = brightText
+	toggleBtn.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+	toggleBtn.TextStrokeTransparency = 0
+	toggleBtn.Font = Enum.Font.GothamBold
+	toggleBtn.TextSize = 10
+	toggleBtn.AutoButtonColor = true
+	toggleBtn.BorderSizePixel = 0
+	toggleBtn.Parent = body
+	Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 6)
+
+	local tBtnStroke = Instance.new("UIStroke")
+	tBtnStroke.Color = Color3.fromRGB(132, 46, 224)
+	tBtnStroke.Thickness = 1.2
+	tBtnStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	tBtnStroke.Parent = toggleBtn
+
+	local spamGrabBtn = Instance.new("TextButton")
+	spamGrabBtn.Name = "SpamGrabBtn"
+	spamGrabBtn.Size = UDim2.new(1, 0, 0, 22)
+	spamGrabBtn.Position = UDim2.new(0, 0, 0, 52)
+	spamGrabBtn.BackgroundColor3 = Color3.fromRGB(36, 24, 58)
+	spamGrabBtn.Text = "SPAM GRAB  •  DESATIVADO"
+	spamGrabBtn.TextColor3 = brightText
+	spamGrabBtn.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+	spamGrabBtn.TextStrokeTransparency = 0
+	spamGrabBtn.Font = Enum.Font.GothamBold
+	spamGrabBtn.TextSize = 9
+	spamGrabBtn.AutoButtonColor = true
+	spamGrabBtn.BorderSizePixel = 0
+	spamGrabBtn.Parent = body
+	Instance.new("UICorner", spamGrabBtn).CornerRadius = UDim.new(0, 6)
+
+	local sgBtnStroke = Instance.new("UIStroke")
+	sgBtnStroke.Color = Color3.fromRGB(132, 46, 224)
+	sgBtnStroke.Thickness = 1.1
+	sgBtnStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	sgBtnStroke.Parent = spamGrabBtn
+
+	local statsGrid = Instance.new("Frame")
+	statsGrid.Size = UDim2.new(1, 0, 0, 50)
+	statsGrid.Position = UDim2.new(0, 0, 0, 78)
+	statsGrid.BackgroundColor3 = darkPurpleCard
+	statsGrid.BackgroundTransparency = 0.08
+	statsGrid.BorderSizePixel = 0
+	statsGrid.Parent = body
+	Instance.new("UICorner", statsGrid).CornerRadius = UDim.new(0, 6)
+	local sGridStroke = Instance.new("UIStroke")
+	sGridStroke.Color = darkPurpleBorder
+	sGridStroke.Thickness = 1.1
+	sGridStroke.Parent = statsGrid
+
+	addDivider(statsGrid, UDim2.new(0.333, 0, 0.18, 0), UDim2.new(0, 1, 0.64, 0))
+	addDivider(statsGrid, UDim2.new(0.666, 0, 0.18, 0), UDim2.new(0, 1, 0.64, 0))
+
+	local function makeStatColumn(xScale, widthScale, labelStr, defaultVal)
+		local col = Instance.new("Frame")
+		col.Size = UDim2.new(widthScale, 0, 1, -4)
+		col.Position = UDim2.new(xScale, 0, 0, 2)
+		col.BackgroundTransparency = 1
+		col.Parent = statsGrid
+
+		local cap = Instance.new("TextLabel")
+		cap.Size = UDim2.new(1, 0, 0, 14)
+		cap.Position = UDim2.new(0, 0, 0, 2)
+		cap.BackgroundTransparency = 1
+		cap.Text = labelStr
+		cap.TextColor3 = labelText
+		cap.Font = Enum.Font.GothamBold
+		cap.TextSize = 8
+		cap.Parent = col
+		applyReadableText(cap, 0.1)
+
+		local val = Instance.new("TextLabel")
+		val.Size = UDim2.new(1, 0, 0, 22)
+		val.Position = UDim2.new(0, 0, 0, 18)
+		val.BackgroundTransparency = 1
+		val.Text = defaultVal
+		val.TextColor3 = brightText
+		val.Font = Enum.Font.GothamBlack
+		val.TextSize = 12
+		val.Parent = col
+		applyReadableText(val, 0.05)
+		return val
+	end
+
+	local killsVal = makeStatColumn(0, 0.333, "KILLS", "0")
+	local timeVal = makeStatColumn(0.333, 0.333, "TEMPO", "00:00")
+	local avgVal = makeStatColumn(0.666, 0.334, "MÉD/KILL", "--")
+
+	local resetStatsBtn = Instance.new("TextButton")
+	resetStatsBtn.Size = UDim2.new(1, 0, 0, 22)
+	resetStatsBtn.Position = UDim2.new(0, 0, 0, 132)
+	resetStatsBtn.BackgroundColor3 = Color3.fromRGB(34, 18, 62)
+	resetStatsBtn.Text = "RESETAR ESTATÍSTICAS"
+	resetStatsBtn.TextColor3 = brightText
+	resetStatsBtn.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+	resetStatsBtn.TextStrokeTransparency = 0
+	resetStatsBtn.Font = Enum.Font.GothamBold
+	resetStatsBtn.TextSize = 9
+	resetStatsBtn.AutoButtonColor = true
+	resetStatsBtn.BorderSizePixel = 0
+	resetStatsBtn.Parent = body
+	Instance.new("UICorner", resetStatsBtn).CornerRadius = UDim.new(0, 6)
+
+	local rBtnStroke = Instance.new("UIStroke")
+	rBtnStroke.Color = Color3.fromRGB(106, 28, 198)
+	rBtnStroke.Thickness = 1.1
+	rBtnStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	rBtnStroke.Parent = resetStatsBtn
+
+	local friendsBox = createFilterRow(body, 158, "AMIGOS:", "ex: Ank Leo (espaço)", darkPurpleCard, darkPurpleBorder, brightText)
+	friendsBox.Text = friendsRawText
+
+	local focusBox = createFilterRow(body, 181, "FOCOS:", "ex: Ank (só foca neles)", darkPurpleCard, darkPurpleBorder, brightText)
+	focusBox.Text = focusRawText
+
+	local consoleBox = Instance.new("Frame")
+	consoleBox.Name = "TerminalBox"
+	consoleBox.Size = UDim2.new(1, 0, 0, 78)
+	consoleBox.Position = UDim2.new(0, 0, 0, 205)
+	consoleBox.BackgroundColor3 = Color3.fromRGB(10, 7, 17)
+	consoleBox.BackgroundTransparency = 0.04
+	consoleBox.BorderSizePixel = 0
+	consoleBox.Parent = body
+	Instance.new("UICorner", consoleBox).CornerRadius = UDim.new(0, 6)
+	local cBoxStroke = Instance.new("UIStroke")
+	cBoxStroke.Color = darkPurpleBorder
+	cBoxStroke.Thickness = 1.15
+	cBoxStroke.Parent = consoleBox
+
+	local consoleScroll = Instance.new("ScrollingFrame")
+	consoleScroll.Name = "TerminalScroll"
+	consoleScroll.Size = UDim2.new(1, -6, 1, -6)
+	consoleScroll.Position = UDim2.new(0, 3, 0, 3)
+	consoleScroll.BackgroundTransparency = 1
+	consoleScroll.BorderSizePixel = 0
+	consoleScroll.ScrollBarThickness = 4
+	consoleScroll.ScrollBarImageColor3 = Color3.fromRGB(154, 72, 255)
+	consoleScroll.ScrollBarImageTransparency = 0.15
+	consoleScroll.ScrollingDirection = Enum.ScrollingDirection.Y
+	consoleScroll.ElasticBehavior = Enum.ElasticBehavior.WhenScrollable
+	consoleScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+	consoleScroll.Parent = consoleBox
+
+	local consolePad = Instance.new("UIPadding")
+	consolePad.PaddingLeft = UDim.new(0, 4)
+	consolePad.PaddingRight = UDim.new(0, 6)
+	consolePad.PaddingTop = UDim.new(0, 2)
+	consolePad.PaddingBottom = UDim.new(0, 4)
+	consolePad.Parent = consoleScroll
+
+	local consoleList = Instance.new("UIListLayout")
+	consoleList.SortOrder = Enum.SortOrder.LayoutOrder
+	consoleList.Padding = UDim.new(0, 1)
+	consoleList.Parent = consoleScroll
+
+	local footerLbl = Instance.new("TextLabel")
+	footerLbl.Name = "Footer"
+	footerLbl.Size = UDim2.new(1, -12, 0, 14)
+	footerLbl.Position = UDim2.new(0, 6, 1, -16)
+	footerLbl.BackgroundTransparency = 1
+	footerLbl.Text = "By: VOID Santos7x"
+	footerLbl.TextColor3 = brightText
+	footerLbl.Font = Enum.Font.GothamBold
+	footerLbl.TextSize = 9
+	footerLbl.Parent = mainFrame
+	applyReadableText(footerLbl, 0.05)
+
+	minBtn.MouseButton1Click:Connect(function()
+		UI.minimized = not UI.minimized
+		body.Visible = not UI.minimized
+		minBtn.Text = UI.minimized and "+" or "-"
+		if UI.minimized then
+			footerLbl.Position = UDim2.new(0, 6, 0, 36)
+			mainFrame.Size = UDim2.new(0, panelWidth, 0, minimizedHeight)
+		else
+			footerLbl.Position = UDim2.new(0, 6, 1, -16)
+			mainFrame.Size = UDim2.new(0, panelWidth, 0, expandedHeight)
+			rebuildConsoleRows()
+		end
+	end)
+
+	local dragging = false
+	local dragStartPos = Vector2.zero
+	local frameStartPos = UDim2.new()
+
+	topBar.InputBegan:Connect(function(inp)
+		if inp.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragging = true
+			dragStartPos = inp.Position
+			frameStartPos = mainFrame.Position
+		end
+	end)
+
+	UserInputService.InputChanged:Connect(function(inp)
+		if dragging and inp.UserInputType == Enum.UserInputType.MouseMovement then
+			local delta = inp.Position - dragStartPos
+			mainFrame.Position = UDim2.new(
+				frameStartPos.X.Scale,
+				frameStartPos.X.Offset + delta.X,
+				frameStartPos.Y.Scale,
+				frameStartPos.Y.Offset + delta.Y
+			)
+		end
+	end)
+
+	UserInputService.InputEnded:Connect(function(inp)
+		if inp.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragging = false
+		end
+	end)
+
+	UI.gui = gui
+	UI.frame = mainFrame
+	UI.body = body
+	UI.statusDot = statusDot
+	UI.statusLbl = statusLbl
+	UI.killsVal = killsVal
+	UI.timeVal = timeVal
+	UI.avgVal = avgVal
+	UI.friendsBox = friendsBox
+	UI.focusBox = focusBox
+	UI.consoleScroll = consoleScroll
+	UI.consoleList = consoleList
+	UI.toggleBtn = toggleBtn
+	UI.spamGrabBtn = spamGrabBtn
+	UI.resetStatsBtn = resetStatsBtn
+	UI.minBtn = minBtn
+	rebuildConsoleRows()
+	refreshStatsUI()
+end
+
+local function printCurrentPosition()
+	local root = getRoot(LocalPlayer.Character)
+	if not root then
+		warn("[VOID AUTO-KILL] Personagem/Root não encontrado para capturar posição.")
+		return
+	end
+	local p = root.Position
+	warn(string.format("[VOID QUADRA POS] Cole isso em ARENA_CENTER: Vector3.new(%.2f, %.2f, %.2f)", p.X, p.Y, p.Z))
+end
+
+local function cleanParticleInstance(inst)
+	if inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam") or inst:IsA("Explosion") then
+		pcall(function()
+			inst.Enabled = false
+			inst:Destroy()
+		end)
+	end
+end
+
+local function startLocalVfxCleanup()
+	if not CLEAN_CLIENT_VFX or fxConn then
+		return
+	end
+	fxConn = Workspace.DescendantAdded:Connect(function(desc)
+		if autoKillEnabled and not waitingInArena then
+			cleanParticleInstance(desc)
+		end
+	end)
+end
+
+local function stopLocalVfxCleanup()
+	if fxConn then
+		fxConn:Disconnect()
+		fxConn = nil
+	end
+end
+
+local function getEquippedToolFast()
+	local now = os.clock()
+	if (now - lastToolCheckClock) >= 0.25 then
+		lastToolCheckClock = now
+		local char = LocalPlayer.Character
+		cachedTool = char and char:FindFirstChildOfClass("Tool") or nil
+	end
+	return cachedTool
+end
+
+local function pickNextTacticalSpot(now)
+	local nextIdx = rng:NextInteger(1, #TACTICAL_SPOTS)
+	if #TACTICAL_SPOTS > 1 and nextIdx == currentSpotIndex then
+		nextIdx = (currentSpotIndex % #TACTICAL_SPOTS) + 1
+	end
+	currentSpotIndex = nextIdx
+	currentSpinOffset = math.rad(rng:NextNumber(-SPIN_JITTER_DEG, SPIN_JITTER_DEG))
+	nextSpotClock = now + POSITION_STEP_INTERVAL
+end
+
+local function getSpotPositionForName(spot, center, flatLook, rightVec)
+	if spot == "BACK" then
+		return center - (flatLook * VARIED_RADIUS)
+	elseif spot == "FRONT" then
+		return center + (flatLook * VARIED_RADIUS)
+	elseif spot == "LEFT" then
+		return center - (rightVec * VARIED_RADIUS)
+	elseif spot == "RIGHT" then
+		return center + (rightVec * VARIED_RADIUS)
+	elseif spot == "UP" then
+		return center - (flatLook * (VARIED_RADIUS * 0.85)) + Vector3.new(0, UP_OFFSET, 0)
+	end
+	return center - (flatLook * VARIED_RADIUS)
+end
+
+local function computeVariedPosition(targetRoot, now)
+	local center = targetRoot.Position
+	local look = targetRoot.CFrame.LookVector
+	local flatLook = Vector3.new(look.X, 0, look.Z)
+	if flatLook.Magnitude < 1e-4 then
+		flatLook = Vector3.new(0, 0, -1)
+	else
+		flatLook = flatLook.Unit
+	end
+
+	local rightVec = Vector3.new(-flatLook.Z, 0, flatLook.X)
+	local nearbyFriends = getNearbyFriendPositions(center, 14)
+
+	if not VARIED_MOVEMENT_ENABLED then
+		local basePos = center - (flatLook * VARIED_RADIUS)
+		if #nearbyFriends > 0 then
+			local away = Vector3.zero
+			for _, fPos in ipairs(nearbyFriends) do
+				local diff = Vector3.new(center.X - fPos.X, 0, center.Z - fPos.Z)
+				if diff.Magnitude > 1e-4 then
+					away += diff.Unit
+				end
+			end
+			if away.Magnitude > 1e-4 then
+				basePos = center + (away.Unit * VARIED_RADIUS)
+			end
+		end
+		return basePos, center
+	end
+
+	if now >= nextSpotClock then
+		pickNextTacticalSpot(now)
+	end
+
+	local desiredPos
+	if #nearbyFriends > 0 then
+		local bestPos = nil
+		local bestMinFriendDist = -math.huge
+		for _, spotName in ipairs(TACTICAL_SPOTS) do
+			local candidate = getSpotPositionForName(spotName, center, flatLook, rightVec)
+			local minDistToFriend = math.huge
+			for _, fPos in ipairs(nearbyFriends) do
+				local d = (candidate - fPos).Magnitude
+				if d < minDistToFriend then
+					minDistToFriend = d
+				end
+			end
+			if minDistToFriend > bestMinFriendDist then
+				bestMinFriendDist = minDistToFriend
+				bestPos = candidate
+			end
+		end
+		desiredPos = bestPos or getSpotPositionForName(TACTICAL_SPOTS[currentSpotIndex], center, flatLook, rightVec)
+	else
+		local spot = TACTICAL_SPOTS[currentSpotIndex]
+		desiredPos = getSpotPositionForName(spot, center, flatLook, rightVec)
+
+		local rel = desiredPos - center
+		local flatRel = Vector3.new(rel.X, 0, rel.Z)
+		if flatRel.Magnitude > 1e-4 then
+			local rotatedXZ = (CFrame.Angles(0, currentSpinOffset, 0) * flatRel)
+			desiredPos = Vector3.new(center.X + rotatedXZ.X, desiredPos.Y, center.Z + rotatedXZ.Z)
+		end
+	end
+
+	local aimPos = Vector3.new(center.X, desiredPos.Y, center.Z)
+	return desiredPos, aimPos
+end
+
+local function triggerFocusedClick(targetPlayer)
+	if waitingInArena or isCurrentlyGrabPaused then
+		return
+	end
+
+	if TARGET_LOCK_ENABLED and targetLockActive then
+		if targetPlayer ~= lockedTarget then
+			return
+		end
+	end
+
+	if not isTargetValid(targetPlayer) then
+		return
+	end
+
+	local myRoot = getRoot(LocalPlayer.Character)
+	local targetRoot = getRoot(targetPlayer.Character)
+	if not myRoot or not targetRoot then
+		return
+	end
+
+	if not isPositionInsideArena(targetRoot.Position) then
+		return
+	end
+
+	local dist = (targetRoot.Position - myRoot.Position).Magnitude
+	if dist > MAX_ATTACK_RANGE then
+		return
+	end
+
+	markFirstHitOnTarget(targetPlayer, os.clock())
+
+	local pos = UserInputService:GetMouseLocation()
+	VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 1)
+	VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 1)
+
+	if ACTIVATE_EQUIPPED_TOOL then
+		local tool = getEquippedToolFast()
+		if tool then
+			tool:Activate()
+		end
+	end
+end
+
+local function applyArenaCenterStandby()
+	if not GO_TO_ARENA_WHEN_EMPTY then
+		return
+	end
+
+	local myChar = LocalPlayer.Character
+	local myRoot = getRoot(myChar)
+	local myHum = getHumanoid(myChar)
+	if not myChar or not myRoot then
+		return
+	end
+
+	if myHum then
+		if savedAutoRotate == nil then
+			savedAutoRotate = myHum.AutoRotate
+		end
+		myHum.AutoRotate = false
+		if myHum.Sit then
+			myHum.Sit = false
+		end
+	end
+
+	myRoot.AssemblyLinearVelocity = Vector3.zero
+	myRoot.AssemblyAngularVelocity = Vector3.zero
+
+	local standPos = ARENA_CENTER + Vector3.new(0, 1.5, 0)
+	myRoot.CFrame = CFrame.lookAt(standPos, standPos + Vector3.new(0, 0, -1))
+	restoreCamera()
+end
+
+local function applyLockAndMovement(targetPlayer, now)
+	if isCurrentlyGrabPaused then
+		return
+	end
+
+	local myChar = LocalPlayer.Character
+	local myRoot = getRoot(myChar)
+	local myHum = getHumanoid(myChar)
+	local targetChar = targetPlayer and targetPlayer.Character
+	local targetRoot = getRoot(targetChar)
+
+	if not myChar or not myRoot or not targetRoot then
+		return
+	end
+
+	if not isPositionInsideArena(targetRoot.Position) then
+		return
+	end
+
+	if myHum then
+		if savedAutoRotate == nil then
+			savedAutoRotate = myHum.AutoRotate
+		end
+		myHum.AutoRotate = false
+		if myHum.Sit then
+			myHum.Sit = false
+		end
+	end
+
+	local desiredPos, aimPos = computeVariedPosition(targetRoot, now)
+
+	myRoot.AssemblyLinearVelocity = Vector3.zero
+	myRoot.AssemblyAngularVelocity = Vector3.zero
+	myRoot.CFrame = CFrame.lookAt(desiredPos, aimPos)
+
+	if LOCK_CAMERA then
+		if not Camera then
+			Camera = Workspace.CurrentCamera
+		end
+		local focusPart = getHead(targetChar) or targetRoot
+		Camera.CameraType = Enum.CameraType.Scriptable
+		local toTarget = (focusPart.Position - desiredPos)
+		local backDir = toTarget.Magnitude > 1e-4 and (-toTarget.Unit) or Vector3.new(0, 0, 1)
+		local camPos = desiredPos + (backDir * 5.2) + Vector3.new(0, 2.5, 0)
+		Camera.CFrame = CFrame.lookAt(camPos, focusPart.Position)
+	end
+end
+
+local function resetStatistics()
+	killCount = 0
+	activeElapsedSeconds = 0
+	totalKillDurationSeconds = 0
+	if autoKillEnabled then
+		lastSessionClock = os.clock()
+	else
+		lastSessionClock = nil
+	end
+	table.clear(firstHitClockByPlayer)
+	table.clear(consoleEntries)
+	pushConsole("Estatísticas resetadas.", Color3.fromRGB(215, 185, 255))
+	refreshStatsUI()
+end
+
+local function updateActiveTimer(now)
+	local t = now or os.clock()
+	if autoKillEnabled then
+		if lastSessionClock ~= nil then
+			local delta = t - lastSessionClock
+			if delta > 0 and delta < 5 then
+				activeElapsedSeconds += delta
+			end
+		end
+		lastSessionClock = t
+	else
+		lastSessionClock = nil
+	end
+end
+
+local function applyFiltersFromUI(logChanges)
+	local fText = UI.friendsBox and UI.friendsBox.Text or friendsRawText
+	local oText = UI.focusBox and UI.focusBox.Text or focusRawText
+
+	friendsRawText = fText
+	focusRawText = oText
+
+	local newFriends = parseSpaceSeparatedTokens(fText)
+	local newFocus = parseSpaceSeparatedTokens(oText)
+
+	friendTokens = newFriends
+	focusTokens = newFocus
+	hasFocusFilter = (#newFocus > 0)
+
+	if autoKillEnabled and lockedTarget and not isTargetValid(lockedTarget) then
+		lockedTarget = nil
+		targetLockActive = false
+		clearTargetHitboxExpansion()
+		local nextTarget = findNearestTargetInArena(nil)
+		if nextTarget then
+			engageTargetLock(nextTarget)
+		elseif GO_TO_ARENA_WHEN_EMPTY then
+			enterArenaStandby(hasFocusFilter and "Aguardando alvo focado na quadra" or "Nenhum alvo válido na quadra")
+		end
+	end
+
+	if logChanges then
+		local matchedFriends = countMatchedPlayersInServer(newFriends)
+		local matchedFocus = countMatchedPlayersInServer(newFocus)
+		pushConsole(
+			"Filtros -> Amigos: " .. tostring(matchedFriends) .. " | Focos: " .. (hasFocusFilter and tostring(matchedFocus) or "TODOS"),
+			Color3.fromRGB(205, 175, 255)
+		)
+	end
+	refreshStatsUI()
+end
+
+local function stopAutoKill(reason)
+	updateActiveTimer(os.clock())
+	autoKillEnabled = false
+	waitingInArena = false
+	targetLockActive = false
+	lockedTarget = nil
+	isSwitchingTarget = false
+	resetGrabBarTracker()
+	lastSessionClock = nil
+	clearTrackedTargetWatch()
+
+	clearTargetHitboxExpansion()
+
+	pcall(function()
+		RunService:UnbindFromRenderStep(BIND_NAME)
+	end)
+
+	if hbConn then
+		hbConn:Disconnect()
+		hbConn = nil
+	end
+
+	stopLocalVfxCleanup()
+
+	local myHum = getHumanoid(LocalPlayer.Character)
+	if myHum and savedAutoRotate ~= nil then
+		myHum.AutoRotate = savedAutoRotate
+	end
+	savedAutoRotate = nil
+
+	restoreCamera()
+	refreshStatsUI()
+	pushConsole("OFF" .. (reason and (" (" .. reason .. ")") or ""), Color3.fromRGB(255, 145, 168))
+	warn("[VOID AUTO-KILL] Desativado (" .. TOGGLE_KEY.Name .. ")" .. (reason and (" - " .. reason) or "."))
+end
+
+local function handleTargetLossOrArenaWait(previousTarget)
+	if not autoKillEnabled or isSwitchingTarget then
+		return
+	end
+
+	if previousTarget and previousTarget.Name == trackedTargetName then
+		local prevHum = trackedTargetHum
+		local diedNow = prevHum and prevHum.Health <= 0
+		if not diedNow and previousTarget.Parent == nil then
+			diedNow = true
+		end
+		if diedNow then
+			clearTrackedTargetWatch()
+			registerKill(previousTarget, previousTarget.Name)
+		end
+	end
+
+	isSwitchingTarget = true
+	lockedTarget = nil
+	targetLockActive = false
+	clearTargetHitboxExpansion()
+
+	if TARGET_SWITCH_DELAY > 0 then
+		task.wait(TARGET_SWITCH_DELAY)
+	end
+
+	if not autoKillEnabled then
+		isSwitchingTarget = false
+		return
+	end
+
+	local nextTarget = findNearestTargetInArena(previousTarget) or findNearestTargetInArena(nil)
+	if nextTarget then
+		engageTargetLock(nextTarget)
+		isSwitchingTarget = false
+		warn("[VOID AUTO-KILL] Target Lock + Hitbox(+5) na quadra em: " .. nextTarget.Name)
+	else
+		isSwitchingTarget = false
+		if GO_TO_ARENA_WHEN_EMPTY then
+			enterArenaStandby("Nenhum alvo dentro da quadra no momento")
+		else
+			stopAutoKill("Sem alvos dentro da quadra.")
+		end
+	end
+end
+
+local function startAutoKill()
+	if autoKillEnabled then
+		return
+	end
+
+	autoKillEnabled = true
+	isSwitchingTarget = false
+	resetGrabBarTracker()
+	lastSessionClock = os.clock()
+	lastClickTime = 0
+	lastToolCheckClock = 0
+	pushConsole("AutoFarm iniciado", Color3.fromRGB(110, 255, 165))
+
+	local firstTarget = findNearestTargetInArena(nil)
+	if firstTarget then
+		engageTargetLock(firstTarget)
+		warn("[VOID AUTO-KILL] ATIVADO (" .. TOGGLE_KEY.Name .. ") | Alvo na quadra: " .. firstTarget.Name)
+	elseif GO_TO_ARENA_WHEN_EMPTY then
+		enterArenaStandby("Quadra vazia ao iniciar")
+	else
+		autoKillEnabled = false
+		lastSessionClock = nil
+		refreshStatsUI()
+		warn("[VOID AUTO-KILL] Nenhum alvo dentro da quadra.")
+		return
+	end
+
+	refreshStatsUI()
+	startLocalVfxCleanup()
+
+	RunService:BindToRenderStep(BIND_NAME, Enum.RenderPriority.Camera.Value + 1, function()
+		if not autoKillEnabled or isSwitchingTarget then
+			return
+		end
+
+		local now = os.clock()
+		if isCurrentlyGrabPaused then
+			if now < grabPauseUntil then
+				applyGrabPausePose()
+			end
+			return
+		end
+
+		if waitingInArena then
+			applyArenaCenterStandby()
+			return
+		end
+
+		if isTargetValid(lockedTarget) then
+			applyLockAndMovement(lockedTarget, now)
+		end
+	end)
+
+	hbConn = RunService.Heartbeat:Connect(function()
+		if not autoKillEnabled then
+			return
+		end
+
+		local now = os.clock()
+		if updateGrabBarPause(now) then
+			return
+		end
+
+		if isSwitchingTarget then
+			return
+		end
+
+		if waitingInArena then
+			local incoming = findNearestTargetInArena(nil)
+			if incoming then
+				engageTargetLock(incoming)
+				warn("[VOID AUTO-KILL] Alvo entrou na quadra! Target Lock em: " .. incoming.Name)
+			else
+				applyArenaCenterStandby()
+				return
+			end
+		end
+
+		if not isTargetValid(lockedTarget) then
+			task.spawn(handleTargetLossOrArenaWait, lockedTarget)
+			return
+		end
+
+		applyLockAndMovement(lockedTarget, now)
+
+		if (now - lastClickTime) >= CLICK_DELAY then
+			lastClickTime = now
+			triggerFocusedClick(lockedTarget)
+		end
+	end)
+end
+
+-- ==========================================
+-- ANTI-AFK AUTOMÁTICO NA EXECUÇÃO
+-- ==========================================
+local function triggerAntiAfkPulse()
+	pcall(function()
+		local cam = Workspace.CurrentCamera
+		if cam then
+			cam.CFrame = cam.CFrame * CFrame.Angles(0, math.rad(0.001), 0)
+		end
+	end)
+	pcall(function()
+		local pos = UserInputService:GetMouseLocation()
+		VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 2, true, game, 1)
+		VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 2, false, game, 1)
+	end)
+end
+
+if antiAfkConn then
+	pcall(function()
+		antiAfkConn:Disconnect()
+	end)
+	antiAfkConn = nil
+end
+
+antiAfkConn = LocalPlayer.Idled:Connect(function()
+	triggerAntiAfkPulse()
+end)
+
+table.insert(consoleEntries, {
+	text = "[" .. os.date("%H:%M:%S") .. "] Pronto. Aperte R para iniciar.",
+	color = Color3.fromRGB(245, 238, 255),
+})
+
+pcall(buildVoidPanel)
+pushConsole("Anti-AFK ativo automático", Color3.fromRGB(198, 175, 255))
+
+if UI.friendsBox then
+	UI.friendsBox.FocusLost:Connect(function()
+		applyFiltersFromUI(true)
+	end)
+end
+
+if UI.focusBox then
+	UI.focusBox.FocusLost:Connect(function()
+		applyFiltersFromUI(true)
+	end)
+end
+
+if UI.toggleBtn then
+	UI.toggleBtn.MouseButton1Click:Connect(function()
+		applyFiltersFromUI(false)
+		if autoKillEnabled then
+			stopAutoKill("Desligado pelo usuário")
+		else
+			startAutoKill()
+		end
+	end)
+end
+
+if UI.spamGrabBtn then
+	UI.spamGrabBtn.MouseButton1Click:Connect(function()
+		setSpamGrabEnabled(not spamGrabEnabled)
+	end)
+end
+
+if UI.resetStatsBtn then
+	UI.resetStatsBtn.MouseButton1Click:Connect(function()
+		resetStatistics()
+	end)
+end
+
+task.spawn(function()
+	while true do
+		if autoKillEnabled then
+			updateActiveTimer(os.clock())
+		end
+		refreshStatsUI()
+		task.wait(0.25)
+	end
+end)
+
+inputBeganConn = UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed or UserInputService:GetFocusedTextBox() ~= nil then
+		return
+	end
+	if input.KeyCode == GRAB_KEY then
+		if GRAB_PAUSE_ENABLED and autoKillEnabled then
+			triggerGrabThreeSecondPause("Grab [G]", os.clock())
+		end
+		return
+	end
+	if input.KeyCode == CAPTURE_POS_KEY then
+		printCurrentPosition()
+		return
+	end
+	if input.KeyCode == TOGGLE_KEY then
+		applyFiltersFromUI(false)
+		if autoKillEnabled then
+			stopAutoKill("Desligado pelo usuário")
+		else
+			startAutoKill()
+		end
+	end
+end)
+
+charAddedConn = LocalPlayer.CharacterAdded:Connect(function(newChar)
+	clearTargetHitboxExpansion()
+	clearTrackedTargetWatch()
+	lockedTarget = nil
+	targetLockActive = false
+	isSwitchingTarget = false
+	resetGrabBarTracker()
+	savedAutoRotate = nil
+	cachedTool = nil
+	lastToolCheckClock = 0
+
+	if autoKillEnabled then
+		updateActiveTimer(os.clock())
+		waitingInArena = GO_TO_ARENA_WHEN_EMPTY
+		pushConsole("Respawnou -> retomando farm", Color3.fromRGB(210, 185, 255))
+		refreshStatsUI()
+		task.spawn(function()
+			local root = newChar:FindFirstChild("HumanoidRootPart") or newChar:WaitForChild("HumanoidRootPart", 8)
+			local hum = newChar:FindFirstChildOfClass("Humanoid") or newChar:WaitForChild("Humanoid", 8)
+			if autoKillEnabled and root and hum then
+				lastSessionClock = os.clock()
+				refreshGrabBarCache()
+				local pct = readCachedBarPercent(os.clock())
+				wasBarAtFull = (pct ~= nil and pct >= 99)
+				local nextTarget = findNearestTargetInArena(nil)
+				if nextTarget then
+					engageTargetLock(nextTarget)
+				elseif GO_TO_ARENA_WHEN_EMPTY then
+					enterArenaStandby("Retomando na quadra após respawn")
+				end
+			end
+		end)
+	end
+end)
+
+warn("[VOID AUTO-KILL - QUADRA CORRIGIDA] Carregado com leitura cacheada da barra 100->0 e pausa de 3s. Aperte P no meio da quadra para pegar a posição e R para iniciar/parar.")
